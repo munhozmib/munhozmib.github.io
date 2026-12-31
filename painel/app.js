@@ -54,7 +54,7 @@
   }
 
   // ---------- estado ----------
-  let dados = { paginas: [], conteudos: [], pubs: [], seguidores: [], mapa: [], execucao: null };
+  let dados = { paginas: [], conteudos: [], pubs: [], seguidores: [], seguidoresHora: [], mapa: [], execucao: null };
   let pagina = new URLSearchParams(location.search).get("pagina") || store.get("paginas-pagina") || "todas";
   const daPagina = (x) => pagina === "todas" || x.pagina === pagina;
   const infoPagina = (slug) => dados.paginas.find((p) => p.slug === slug) ?? { slug, nome: slug, prefixo: "" };
@@ -106,13 +106,15 @@
 
   // ---------- dados ----------
   async function carregar() {
-    const [pg, c, p, sg, mp, x] = await Promise.all([
+    const [pg, c, p, sg, mp, x, sh] = await Promise.all([
       db.from("paginas").select("slug,nome,prefixo").order("nome"),
       db.from("conteudos").select("pagina,id,titulo,tipo,etapa,drive_pasta_id,legenda,criado_em,concluido_em").order("id", { ascending: false }),
       db.from("painel_publicacoes").select("*"),
       db.from("seguidores").select("pagina,rede,data,seguidores").order("data", { ascending: false }).limit(2000),
       db.rpc("painel_mapa_horas", { p_pagina: pagina === "todas" ? null : pagina }),
       db.from("execucoes").select("iniciado_em,processamento_ms,erro").order("iniciado_em", { ascending: false }).limit(1),
+      // Leituras de hora em hora (última de cada conta nas últimas 24 h); se faltar, vale a leitura diária.
+      db.from("seguidores_leituras").select("pagina,rede,lido_em,seguidores").gte("lido_em", new Date(Date.now() - 24 * H).toISOString()).order("lido_em", { ascending: false }).limit(1000),
     ]);
     const erro = [pg, c, p, sg, mp, x].find((r) => r.error);
     if (erro) {
@@ -120,7 +122,7 @@
       $("#view").innerHTML = `<p class="wait">Não foi possível ler o banco: ${esc(erro.error.message)}</p>`;
       return;
     }
-    dados = { paginas: pg.data, conteudos: c.data.filter(daPagina), pubs: p.data.filter(daPagina), seguidores: sg.data.filter(daPagina), mapa: mp.data, execucao: x.data[0] ?? null };
+    dados = { paginas: pg.data, conteudos: c.data.filter(daPagina), pubs: p.data.filter(daPagina), seguidores: sg.data.filter(daPagina), seguidoresHora: (sh.data ?? []).filter(daPagina), mapa: mp.data, execucao: x.data[0] ?? null };
     ativas = REDES.filter((x) => dados.pubs.some((p) => p.rede === x.rede) || dados.seguidores.some((s) => s.rede === x.rede));
     if (!ativas.length) ativas = REDES.slice(0, 2);
     seletor();
@@ -204,14 +206,16 @@
       <div class="kpi"><span>Top 5 posts <i>visualizações</i></span><div class="seg">${bot("7", "7 dias")}${bot("tudo", "Desde sempre")}</div>${topPosts()}</div>
       <div class="kpi"><span>Quando as visualizações chegam <i>por dia da semana e hora</i></span>${mapaHoras()}</div>`;
   }
-  // Totais desde sempre, com a divisão por rede; seguidores vêm da leitura diária das contas.
+  // Totais desde sempre, com a divisão por rede; seguidores: valor da última hora; o ganho parte da primeira leitura diária.
   function totais() {
     const pubs = dados.pubs, somaRede = (rede, c) => pubs.filter((p) => p.rede === rede).reduce((a, p) => a + (p[c] ?? 0), 0);
     const seg = (rede) => dados.seguidores.filter((s) => s.rede === rede);
     // Seguidores: soma da leitura mais recente de cada conta da rede (uma ou várias páginas).
+    const agora = (s) => dados.seguidoresHora.find((x) => x.pagina === s.pagina && x.rede === s.rede)?.seguidores ?? s.seguidores ?? 0;
+    const lido = dados.seguidoresHora[0]?.lido_em;
     const atual = (rede) => {
       const vistos = new Set(), u = seg(rede).filter((s) => !vistos.has(s.pagina) && vistos.add(s.pagina));
-      return u.length ? u.reduce((a, s) => a + (s.seguidores ?? 0), 0) : null;
+      return u.length ? u.reduce((a, s) => a + agora(s), 0) : null;
     };
     const bloco = (rot, vals, extra = "") => {
       const t = soma(...vals), p = pcts(vals, t);
@@ -222,12 +226,12 @@
     const desde = ativas.flatMap((x) => seg(x.rede)).map((s) => s.data).sort()[0];
     const ganho = (l) => [...new Set(l.map((s) => s.pagina))].reduce((a, x) => {
       const q = l.filter((s) => s.pagina === x);
-      return a + (q[0].seguidores ?? 0) - (q.at(-1).seguidores ?? 0);
+      return a + agora(q[0]) - (q.at(-1).seguidores ?? 0);
     }, 0);
     const g = ativas.reduce((a, x) => a + ganho(seg(x.rede)), 0);
     return bloco("Visualizações <i>total</i>", ativas.map((x) => somaRede(x.rede, "visualizacoes")))
       + bloco("Curtidas <i>total</i>", ativas.map((x) => somaRede(x.rede, "curtidas")))
-      + bloco("Seguidores", ativas.map((x) => atual(x.rede)), desde ? `<em class="gain">${g >= 0 ? "+" : ""}${n(g)} desde ${dt(desde + "T12:00:00Z", false)}</em>` : "");
+      + bloco("Seguidores", ativas.map((x) => atual(x.rede)), desde ? `<em class="gain">${g >= 0 ? "+" : ""}${n(g)} desde ${dt(desde + "T12:00:00Z", false)}${lido ? ` · lido ${dt(lido)}` : ""}</em>` : "");
   }
   function topPosts() {
     const L = linhas.filter((r) => r.publicado && views(r) && (topPeriodo === "tudo" || Date.now() - Date.parse(r.publicado) <= 7 * 24 * H))
